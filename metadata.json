@@ -1,0 +1,6 @@
+{
+  "name": "Clipcut",
+  "description": "Local browser video trimmer and compressor powered by WebCodecs.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
