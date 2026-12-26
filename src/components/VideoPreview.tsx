@@ -1,5 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
-import { Pause, Play, RefreshCw } from 'lucide-react';
+import {
+  Maximize,
+  Pause,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  RotateCw,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
 import {
   formatBytes,
   formatTimecode,
@@ -17,6 +26,8 @@ interface VideoPreviewProps {
   currentTime: number;
   onTimeUpdate: (time: number) => void;
   onReplaceFile: () => void;
+  onSeek: (time: number) => void;
+  isProcessing: boolean;
   seekRequest: { time: number; seq: number } | null;
 }
 
@@ -30,10 +41,27 @@ export function VideoPreview({
   currentTime,
   onTimeUpdate,
   onReplaceFile,
+  onSeek,
+  isProcessing,
   seekRequest,
 }: VideoPreviewProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const [isPlaying, setIsPlaying] = useState(false);
+  const stageRef = useRef<HTMLDivElement>(null);
+  const [volume, setVolume] = useState(1);
+  const [silenced, setSilenced] = useState(false);
+
+  useEffect(() => {
+    if (videoRef.current) videoRef.current.volume = volume;
+  }, [volume]);
+
+  // Free the decoder while exporting.
+  useEffect(() => {
+    if (isProcessing) videoRef.current?.pause();
+  }, [isProcessing]);
+
+  const skip = (seconds: number) =>
+    onSeek(Math.max(0, Math.min(metadata.durationSec, currentTime + seconds)));
 
   useEffect(() => {
     const el = videoRef.current;
@@ -44,7 +72,7 @@ export function VideoPreview({
   useEffect(() => {
     const el = videoRef.current;
     if (!el) return;
-    if (el.currentTime < start || el.currentTime >= end) {
+    if (el.currentTime < start - 0.01 || el.currentTime > end + 0.01) {
       el.currentTime = start;
       onTimeUpdate(start);
     }
@@ -96,17 +124,20 @@ export function VideoPreview({
   };
 
   const isQuarterTurn = rotate === 90 || rotate === 270;
-  const stageClass = isQuarterTurn
-    ? 'relative flex h-[300px] w-full items-center justify-center overflow-hidden bg-stage sm:h-[400px]'
-    : 'relative flex max-h-[420px] min-h-[220px] w-full items-center justify-center overflow-hidden bg-stage';
+  const stageClass = `stage group relative flex w-full items-center justify-center overflow-hidden bg-stage ${
+    isQuarterTurn ? 'h-[360px] sm:h-[460px]' : 'min-h-[260px]'
+  }`;
+  const button =
+    'inline-flex h-11 min-w-11 cursor-pointer items-center justify-center text-white hover:bg-white/15';
+  const silent = mute || silenced;
 
   return (
-    <div className="flex flex-col border border-ink bg-surface">
-      <div className={stageClass}>
+    <div className="flex flex-col overflow-hidden rounded-xl border border-rule bg-surface">
+      <div ref={stageRef} className={stageClass}>
         <video
           ref={videoRef}
           src={src}
-          muted={mute}
+          muted={silent}
           playsInline
           preload="metadata"
           onPlay={() => setIsPlaying(true)}
@@ -114,40 +145,103 @@ export function VideoPreview({
           onEnded={() => setIsPlaying(false)}
           onTimeUpdate={handleTimeUpdate}
           onClick={() => void togglePlayback()}
-          className={`cursor-pointer object-contain transition-transform duration-150 ${
-            isQuarterTurn ? 'max-h-[260px] max-w-[260px] sm:max-h-[360px] sm:max-w-[360px]' : 'max-h-[420px] max-w-full'
+          className={`cursor-pointer object-contain ${
+            isQuarterTurn
+              ? 'max-h-[300px] max-w-[300px] sm:max-h-[420px] sm:max-w-[420px]'
+              : 'max-h-[480px] w-full'
           }`}
-          style={{
-            transform: rotate === 0 ? undefined : `rotate(${rotate}deg)`,
-          }}
+          style={{ transform: rotate === 0 ? undefined : `rotate(${rotate}deg)` }}
         />
+
+        <div
+          className={`absolute inset-x-0 bottom-0 bg-black/75 px-2 pt-1 pb-1 transition-opacity ${
+            isPlaying ? 'opacity-0 group-hover:opacity-100 focus-within:opacity-100' : ''
+          }`}
+        >
+          <input
+            type="range"
+            aria-label="Seek"
+            aria-valuetext={formatTimecode(currentTime)}
+            min={0}
+            max={metadata.durationSec}
+            step={0.01}
+            value={currentTime}
+            onChange={(e) => onSeek(Number(e.target.value))}
+            className="block h-6 w-full cursor-pointer accent-accent"
+          />
+          <div className="flex items-center">
+            <button type="button" className={button} onClick={() => skip(-5)} aria-label="Back 5 seconds">
+              <RotateCcw className="h-4 w-4" aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className={button}
+              onClick={() => void togglePlayback()}
+              aria-label={isPlaying ? 'Pause preview' : 'Play preview'}
+            >
+              {isPlaying ? (
+                <Pause className="h-5 w-5" aria-hidden="true" />
+              ) : (
+                <Play className="h-5 w-5" aria-hidden="true" />
+              )}
+            </button>
+            <button type="button" className={button} onClick={() => skip(5)} aria-label="Forward 5 seconds">
+              <RotateCw className="h-4 w-4" aria-hidden="true" />
+            </button>
+            <span className="ml-1 font-mono text-xs tabular-nums text-white">
+              {formatTimecode(currentTime)}
+              <span className="hidden text-white/60 sm:inline"> / {formatTimecode(metadata.durationSec)}</span>
+            </span>
+            <button
+              type="button"
+              className={`${button} ml-auto disabled:opacity-40`}
+              disabled={mute || !metadata.hasAudio}
+              onClick={() => setSilenced(!silenced)}
+              aria-label={silent ? 'Unmute preview' : 'Mute preview'}
+            >
+              {silent ? (
+                <VolumeX className="h-4 w-4" aria-hidden="true" />
+              ) : (
+                <Volume2 className="h-4 w-4" aria-hidden="true" />
+              )}
+            </button>
+            <input
+              type="range"
+              aria-label="Preview volume"
+              min={0}
+              max={1}
+              step={0.05}
+              value={silent ? 0 : volume}
+              disabled={mute || !metadata.hasAudio}
+              onChange={(e) => {
+                setVolume(Number(e.target.value));
+                setSilenced(false);
+              }}
+              className="hidden w-20 cursor-pointer accent-accent sm:block"
+            />
+            {document.fullscreenEnabled && (
+              <button
+                type="button"
+                className={button}
+                aria-label="Toggle fullscreen"
+                onClick={() =>
+                  void (document.fullscreenElement
+                    ? document.exitFullscreen()
+                    : stageRef.current?.requestFullscreen())
+                }
+              >
+                <Maximize className="h-4 w-4" aria-hidden="true" />
+              </button>
+            )}
+          </div>
+        </div>
       </div>
 
-      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-rule px-4 py-3">
-        <div className="flex items-center gap-3">
-          <button
-            type="button"
-            onClick={() => void togglePlayback()}
-            aria-label={isPlaying ? 'Pause preview' : 'Play preview'}
-            className="inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center gap-2 border border-ink bg-paper px-4 text-sm font-semibold text-ink transition-colors hover:bg-ink hover:text-white"
-          >
-            {isPlaying ? (
-              <Pause className="h-4 w-4" aria-hidden="true" />
-            ) : (
-              <Play className="h-4 w-4" aria-hidden="true" />
-            )}
-            <span>{isPlaying ? 'Pause' : 'Play'}</span>
-          </button>
-
-          <span className="font-mono text-sm tabular-nums text-ink">
-            {formatTimecode(currentTime)}
-          </span>
-        </div>
-
+      <div className="flex justify-end border-t border-rule px-2">
         <button
           type="button"
           onClick={onReplaceFile}
-          className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 px-3 text-sm font-semibold text-ink underline underline-offset-4 hover:text-accent"
+          className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 px-3 text-sm font-semibold text-muted hover:text-ink"
         >
           <RefreshCw className="h-4 w-4" aria-hidden="true" />
           <span>Change video</span>

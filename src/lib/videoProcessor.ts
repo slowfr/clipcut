@@ -20,6 +20,7 @@ import {
 import {
   computeBitratePlan,
   computeTargetDimensions,
+  fitDimensionsToBitrate,
   describeDiscardReason,
   type EditSettings,
   isTrimOnly,
@@ -51,6 +52,46 @@ export interface ProcessProgress {
 
 const PREFERRED_VIDEO_CODECS: VideoCodec[] = ['avc', 'vp9', 'av1'];
 const PREFERRED_AUDIO_CODECS: AudioCodec[] = ['aac', 'opus', 'mp3', 'flac'];
+
+const STALL_MS = 10_000;
+class StallError extends Error {}
+
+// Some hardware encoders stop emitting frames without raising an error, so watch progress ourselves.
+function executeWithStallGuard(
+  conversion: Conversion,
+  signal: AbortSignal,
+  onAdvance: (progress: number) => void
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    let last = 0;
+    let since = Date.now();
+    const finish = (err?: unknown) => {
+      clearInterval(timer);
+      signal.removeEventListener('abort', abort);
+      if (err) reject(err);
+      else resolve();
+    };
+    const stop = (err: Error) => {
+      void conversion.cancel().catch(() => {});
+      finish(err);
+    };
+    const abort = () => stop(new ConversionCanceledError());
+    const timer = setInterval(() => {
+      // Past 99% the muxer is writing the file and reports nothing.
+      if (document.hidden || last >= 0.99) since = Date.now();
+      else if (Date.now() - since > STALL_MS) stop(new StallError('Encoder stalled'));
+    }, 500);
+    signal.addEventListener('abort', abort, { once: true });
+    conversion.onProgress = (progress) => {
+      if (progress > last) {
+        last = progress;
+        since = Date.now();
+      }
+      onAdvance(progress);
+    };
+    conversion.execute().then(() => finish(), finish);
+  });
+}
 
 const mp4Format = new Mp4OutputFormat({ fastStart: 'in-memory' });
 const MP4_VIDEO_CODECS = new Set<string>(mp4Format.getSupportedVideoCodecs());
@@ -375,6 +416,7 @@ async function runSingleConversion(params: {
   attempt: 1 | 2;
   previousOutputBytes?: number;
   previousVideoBps?: number;
+  software: boolean;
   signal: AbortSignal;
   onProgress: (p: ProcessProgress) => void;
 }): Promise<{
@@ -391,6 +433,7 @@ async function runSingleConversion(params: {
     attempt,
     previousOutputBytes,
     previousVideoBps,
+    software,
     signal,
     onProgress,
   } = params;
@@ -445,12 +488,17 @@ async function runSingleConversion(params: {
       });
       chosenVideoBps = plan.videoBps;
       targetBytes = plan.targetBytes;
+      // On the retry, a resolution left on "Original" is lowered so the bitrate can actually fit.
+      const fitted =
+        attempt === 2 && settings.resolution === 'original'
+          ? fitDimensionsToBitrate(dims.width, dims.height, plan.videoBps)
+          : dims;
 
       videoOptions = {
         forceTranscode: true,
         codec: preflight.videoCodec ?? undefined,
-        ...(settings.resolution !== 'original'
-          ? { width: dims.width, height: dims.height, fit: 'contain' as const }
+        ...(settings.resolution !== 'original' || fitted.width !== dims.width
+          ? { width: fitted.width, height: fitted.height, fit: 'contain' as const }
           : {}),
         rotate: settings.rotate,
         allowTransformationMetadata: false,
@@ -498,18 +546,14 @@ async function runSingleConversion(params: {
     }
   }
 
-  let activeConversion: Conversion | null = null;
-  const onAbort = () => {
-    if (activeConversion) {
-      void activeConversion.cancel();
-    }
-  };
+  if (software && preflight.mode === 'transcode') {
+    videoOptions.hardwareAcceleration = 'prefer-software';
+  }
 
   if (signal.aborted) {
     input.dispose();
     throw new ConversionCanceledError();
   }
-  signal.addEventListener('abort', onAbort, { once: true });
 
   try {
     const conversion = await Conversion.init({
@@ -536,8 +580,6 @@ async function runSingleConversion(params: {
       audio: audioOptions,
       showWarnings: false,
     });
-
-    activeConversion = conversion;
 
     if (keepAudio) {
       const droppedAudio = conversion.discardedTracks.find(
@@ -572,21 +614,17 @@ async function runSingleConversion(params: {
     const label =
       preflight.mode === 'copy'
         ? 'Copying streams without re-encoding'
-        : attempt === 2
+        : software
+          ? 'Encoding in software (slower)'
+          : attempt === 2
           ? 'Retrying with lower bitrate'
           : 'Encoding MP4';
 
     onProgress({ progress: 0, label, attempt });
 
-    conversion.onProgress = (progress) => {
-      onProgress({
-        progress: Math.max(0, Math.min(1, progress)),
-        label,
-        attempt,
-      });
-    };
-
-    await conversion.execute();
+    await executeWithStallGuard(conversion, signal, (progress) => {
+      onProgress({ progress: Math.max(0, Math.min(1, progress)), label, attempt });
+    });
 
     const buffer = target.buffer;
     if (!buffer || buffer.byteLength === 0) {
@@ -600,9 +638,16 @@ async function runSingleConversion(params: {
       targetBytes,
     };
   } finally {
-    signal.removeEventListener('abort', onAbort);
     input.dispose();
   }
+}
+
+function stallMessage(err: unknown): unknown {
+  return err instanceof StallError
+    ? new Error(
+        'The video encoder stopped responding. Try a lower resolution, close other video tabs, or use another browser.'
+      )
+    : err;
 }
 
 export async function processVideo(params: {
@@ -615,21 +660,42 @@ export async function processVideo(params: {
   const { file, metadata, settings, signal, onProgress } = params;
 
   onProgress({ progress: 0, label: 'Checking codec support', attempt: 1 });
-  const preflight = await checkCodecSupport(file, settings);
+  let preflight = await checkCodecSupport(file, settings);
 
   if (!preflight.supported) {
     throw new Error(preflight.reason ?? 'This file or browser is not supported.');
   }
 
-  let run = await runSingleConversion({
-    file,
-    settings,
-    preflight,
-    hasAudio: metadata.hasAudio,
-    attempt: 1,
-    signal,
-    onProgress,
-  });
+  let software = false;
+  const runWithFallback = async (
+    extra: { attempt: 1 | 2; previousOutputBytes?: number; previousVideoBps?: number }
+  ) => {
+    const base = { file, settings, hasAudio: metadata.hasAudio, signal, onProgress, ...extra };
+    try {
+      return await runSingleConversion({ ...base, preflight, software });
+    } catch (err) {
+      if (!(err instanceof StallError) || software) throw stallMessage(err);
+      software = true;
+      // The software encoder may not offer the same codec (often no H.264), so pick again.
+      const dims = computeTargetDimensions(
+        metadata.displayWidth,
+        metadata.displayHeight,
+        settings.rotate,
+        settings.resolution
+      );
+      const wanted = { ...dims, hardwareAcceleration: 'prefer-software' as const };
+      const videoCodec = await getFirstEncodableVideoCodec(PREFERRED_VIDEO_CODECS, wanted);
+      if (!videoCodec) throw stallMessage(err);
+      preflight = { ...preflight, videoCodec, videoBitrateMode: 'variable' };
+      try {
+        return await runSingleConversion({ ...base, preflight, software });
+      } catch (again) {
+        throw stallMessage(again);
+      }
+    }
+  };
+
+  let run = await runWithFallback({ attempt: 1 });
 
   let retried = false;
 
@@ -639,16 +705,10 @@ export async function processVideo(params: {
     !signal.aborted
   ) {
     retried = true;
-    run = await runSingleConversion({
-      file,
-      settings,
-      preflight,
-      hasAudio: metadata.hasAudio,
+    run = await runWithFallback({
       attempt: 2,
       previousOutputBytes: run.blob.size,
       previousVideoBps: run.videoBps,
-      signal,
-      onProgress,
     });
   }
 

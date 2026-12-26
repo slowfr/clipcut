@@ -154,6 +154,17 @@ export function computeTargetDimensions(
   };
 }
 
+// About 0.035 bits per pixel per frame at 30 fps is the floor below which encoders overshoot.
+export function fitDimensionsToBitrate(
+  width: number,
+  height: number,
+  videoBps: number
+): { width: number; height: number } {
+  const scale = Math.sqrt(videoBps / (0.035 * 30) / (width * height));
+  if (scale >= 1) return { width, height };
+  return { width: makeEven(width * scale), height: makeEven(height * scale) };
+}
+
 export function computeBitratePlan(params: {
   targetSizeMb: number;
   durationSec: number;

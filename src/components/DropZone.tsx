@@ -43,13 +43,13 @@ export function DropZone({ onFileSelected, isLoading, error }: DropZoneProps) {
         onDrop={handleDrop}
         onDragOver={handleDragOver}
         onDragLeave={handleDragLeave}
-        className={`border-2 border-dashed p-8 sm:p-14 transition-colors ${
+        className={`rounded-2xl border-2 border-dashed p-8 sm:p-14 transition-colors ${
           isDragging
             ? 'border-accent bg-surface'
-            : 'border-ink/40 bg-surface'
+            : 'border-rule bg-surface'
         }`}
       >
-        <div className="mx-auto flex max-w-2xl flex-col items-start gap-5">
+        <div className="mx-auto flex max-w-2xl flex-col items-center gap-6 py-6 text-center">
           <div className="flex flex-col gap-3">
             <h1 className="font-display text-4xl font-black leading-[1.02] tracking-tight text-balance text-ink sm:text-6xl">
               Trim and compress video locally
@@ -68,12 +68,12 @@ export function DropZone({ onFileSelected, isLoading, error }: DropZoneProps) {
             className="sr-only"
           />
 
-          <div className="flex flex-wrap items-center gap-4">
+          <div className="flex flex-col items-center gap-3">
             <button
               type="button"
               disabled={isLoading}
               onClick={() => inputRef.current?.click()}
-              className="inline-flex min-h-[48px] cursor-pointer items-center gap-2 bg-accent px-6 py-3 text-base font-semibold text-white transition-colors hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-60"
+              className="inline-flex min-h-[48px] cursor-pointer items-center gap-2 bg-accent px-6 py-3 text-base font-semibold text-on-accent transition-colors hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-60"
             >
               <Upload className="h-5 w-5" aria-hidden="true" />
               <span>{isLoading ? 'Reading video...' : 'Choose video'}</span>

@@ -5,6 +5,7 @@ import {
   clampTrimRange,
   computeBitratePlan,
   computeTargetDimensions,
+  fitDimensionsToBitrate,
   formatBytes,
   formatTimecode,
   isTrimOnly,
@@ -107,4 +108,10 @@ test('buildOutputFilename, formatBytes, and parseTargetSizeMb handle edge cases'
   assert.equal(parseTargetSizeMb('2.5'), 2.5);
   assert.ok(Number.isNaN(parseTargetSizeMb('0')));
   assert.ok(Number.isNaN(parseTargetSizeMb('abc')));
+});
+
+test('fitDimensionsToBitrate only shrinks when the bitrate is too low', () => {
+  assert.deepEqual(fitDimensionsToBitrate(1280, 720, 5_000_000), { width: 1280, height: 720 });
+  const small = fitDimensionsToBitrate(1280, 720, 400_000);
+  assert.ok(small.width < 1280 && small.width % 2 === 0 && small.height % 2 === 0);
 });

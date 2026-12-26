@@ -1,26 +1,39 @@
 @import "tailwindcss";
 
 @theme {
-  --color-paper: #f4f3ee;
-  --color-surface: #ffffff;
-  --color-ink: #141416;
-  --color-muted: #525258;
-  --color-rule: #d0cec7;
-  --color-stage: #0f0f12;
-  --color-accent: #d61f69;
-  --color-accent-hover: #b01654;
-  --color-danger-bg: #fdf2f2;
-  --color-danger-ink: #991b1b;
-  --color-danger-rule: #e5b4b4;
-  --color-ok-bg: #f1f7f3;
-  --color-ok-ink: #165933;
-  --color-ok-rule: #b8d8c4;
+  --color-paper: #111113;
+  --color-surface: #1a1a1e;
+  --color-raised: #25252a;
+  --color-ink: #f1f1f3;
+  --color-muted: #a2a2ac;
+  --color-rule: #33333a;
+  --color-stage: #000000;
+  --color-accent: #ffc53d;
+  --color-accent-hover: #ffd470;
+  --color-on-accent: #1c1503;
+  --color-danger-bg: #2c1416;
+  --color-danger-ink: #ffb4b4;
+  --color-danger-rule: #6b2a2f;
+  --color-ok-bg: #12261b;
+  --color-ok-ink: #8fe0b0;
+  --color-ok-rule: #275c3f;
   --font-display: "Barlow Condensed", "Arial Narrow", sans-serif;
   --font-sans: "Barlow", system-ui, -apple-system, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
 }
 
 @layer base {
+  :root {
+    color-scheme: dark;
+  }
+
+  button,
+  input,
+  select,
+  a[download] {
+    border-radius: 8px;
+  }
+
   html,
   body {
     background-color: var(--color-paper);
@@ -39,6 +52,10 @@
   :focus-visible {
     outline: 2px solid var(--color-accent);
   }
+}
+
+.stage:fullscreen video:not([style]) {
+  max-height: 100%;
 }
 
 .touch-pan-none {

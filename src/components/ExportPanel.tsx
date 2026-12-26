@@ -72,7 +72,7 @@ export function ExportPanel({
   const canExport = !isProcessing && !targetSizeError;
 
   return (
-    <aside className="flex flex-col gap-5 border border-ink bg-surface p-4 sm:p-5">
+    <aside className="flex flex-col gap-5 rounded-xl border border-rule bg-surface p-4 sm:p-5">
       <div className="flex items-baseline justify-between gap-2">
         <h2 className="font-display text-2xl font-extrabold leading-none text-ink">
           Export options
@@ -92,8 +92,8 @@ export function ExportPanel({
           onClick={() => onSettingsChange({ mute: !settings.mute })}
           className={`flex min-h-[44px] w-full cursor-pointer items-center justify-between border px-3.5 py-2 text-sm font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
             settings.mute
-              ? 'border-ink bg-ink text-white'
-              : 'border-ink bg-paper text-ink hover:bg-ink/5'
+              ? 'border-ink bg-ink text-paper'
+              : 'border-rule bg-paper text-ink hover:bg-ink/5'
           }`}
         >
           <span className="flex items-center gap-2">
@@ -130,11 +130,11 @@ export function ExportPanel({
                 onClick={() => onSettingsChange({ rotate: angle })}
                 className={`min-h-[44px] cursor-pointer border font-mono text-sm font-semibold tabular-nums transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${
                   active
-                    ? 'border-ink bg-ink text-white'
-                    : 'border-rule bg-paper text-ink hover:border-ink'
+                    ? 'border-ink bg-ink text-paper'
+                    : 'border-rule bg-paper text-ink hover:border-rule'
                 }`}
               >
-                {angle}deg
+                {angle}°
               </button>
             );
           })}
@@ -153,7 +153,7 @@ export function ExportPanel({
           onChange={(e) =>
             onSettingsChange({ resolution: e.target.value as ResolutionPreset })
           }
-          className="min-h-[44px] w-full border border-ink bg-paper px-3 py-2 text-sm font-semibold text-ink disabled:opacity-60"
+          className="min-h-[44px] w-full border border-rule bg-paper px-3 py-2 text-sm font-semibold text-ink disabled:opacity-60"
         >
           {RESOLUTION_OPTIONS.map((preset) => {
             const dims = computeTargetDimensions(
@@ -185,7 +185,7 @@ export function ExportPanel({
           value={targetSizeDraft}
           onChange={(e) => onTargetSizeDraftChange(e.target.value)}
           aria-invalid={Boolean(targetSizeError)}
-          className="min-h-[44px] w-full border border-ink bg-paper px-3 py-2 font-mono text-base tabular-nums text-ink placeholder:font-sans placeholder:text-sm placeholder:text-muted disabled:opacity-60"
+          className="min-h-[44px] w-full border border-rule bg-paper px-3 py-2 font-mono text-base tabular-nums text-ink placeholder:font-sans placeholder:text-sm placeholder:text-muted disabled:opacity-60"
         />
         {targetSizeError ? (
           <span className="text-xs text-danger-ink" role="alert">
@@ -229,12 +229,12 @@ export function ExportPanel({
           type="button"
           disabled={!canExport}
           onClick={onExport}
-          className="min-h-[48px] w-full cursor-pointer bg-accent px-5 py-3 text-base font-semibold text-white transition-colors hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-50"
+          className="min-h-[48px] w-full cursor-pointer bg-accent px-5 py-3 text-base font-semibold text-on-accent transition-colors hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-50"
         >
           Export MP4
         </button>
       ) : (
-        <div className="flex flex-col gap-3 border border-ink bg-paper p-3.5">
+        <div className="flex flex-col gap-3 border border-rule bg-paper p-3.5">
           <div className="flex items-center justify-between gap-2 text-sm">
             <span className="font-semibold text-ink">
               {progress?.label ?? 'Working'}
@@ -250,7 +250,7 @@ export function ExportPanel({
             aria-valuemax={100}
             aria-valuenow={Math.round((progress?.progress ?? 0) * 100)}
             aria-label={progress?.label ?? 'Export progress'}
-            className="h-3 w-full overflow-hidden border border-ink bg-surface"
+            className="h-3 w-full overflow-hidden border border-rule bg-surface"
           >
             <div
               className="h-full bg-accent transition-[width] duration-100"
@@ -261,7 +261,7 @@ export function ExportPanel({
           <button
             type="button"
             onClick={onCancel}
-            className="inline-flex min-h-[44px] w-full cursor-pointer items-center justify-center gap-2 border border-ink bg-surface px-4 text-sm font-semibold text-ink hover:bg-ink hover:text-white"
+            className="inline-flex min-h-[44px] w-full cursor-pointer items-center justify-center gap-2 border border-rule bg-surface px-4 text-sm font-semibold text-ink hover:bg-ink hover:text-paper"
           >
             <X className="h-4 w-4" aria-hidden="true" />
             <span>Cancel</span>
@@ -318,7 +318,7 @@ export function ExportPanel({
           <a
             href={result.url}
             download={buildOutputFilename(metadata.name)}
-            className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 bg-ink px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-ink/85"
+            className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 bg-ink px-4 py-2.5 text-sm font-semibold text-paper transition-colors hover:bg-ink/85"
           >
             <Download className="h-4 w-4" aria-hidden="true" />
             <span>Download MP4</span>

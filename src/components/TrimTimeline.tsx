@@ -4,9 +4,13 @@ import {
   formatTimecode,
   MIN_TRIM_GAP_SEC,
   parseTimecode,
+  type RotationAngle,
 } from '../lib/mediaMath';
+import { useFilmstrip } from '../lib/useFilmstrip';
 
 interface TrimTimelineProps {
+  src: string;
+  rotate: RotationAngle;
   duration: number;
   start: number;
   end: number;
@@ -17,6 +21,8 @@ interface TrimTimelineProps {
 }
 
 export function TrimTimeline({
+  src,
+  rotate,
   duration,
   start,
   end,
@@ -26,6 +32,7 @@ export function TrimTimeline({
   disabled = false,
 }: TrimTimelineProps) {
   const trackRef = useRef<HTMLDivElement>(null);
+  const frames = useFilmstrip(src, duration, rotate);
   const [dragging, setDragging] = useState<'start' | 'end' | null>(null);
   const [startDraft, setStartDraft] = useState(() => formatTimecode(start));
   const [endDraft, setEndDraft] = useState(() => formatTimecode(end));
@@ -172,7 +179,7 @@ export function TrimTimeline({
   const clipLength = Math.max(0, end - start);
 
   return (
-    <div className="flex flex-col gap-4 border border-rule bg-surface p-4 sm:p-5">
+    <div className="flex flex-col gap-4 rounded-xl border border-rule bg-surface p-4 sm:p-5">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <h2 className="font-display text-2xl font-extrabold leading-none text-ink">
           Trim range
@@ -190,28 +197,34 @@ export function TrimTimeline({
         <div
           ref={trackRef}
           onPointerDown={handleTrackClick}
-          className="relative h-12 w-full cursor-pointer select-none border border-ink bg-paper touch-pan-none"
+          className="relative h-16 w-full cursor-pointer select-none bg-raised touch-pan-none"
         >
+          <div className="pointer-events-none absolute inset-0 flex overflow-hidden" data-testid="filmstrip">
+            {frames.map((frame, i) => (
+              <img key={i} src={frame} alt="" className="h-full w-[10%] object-cover" />
+            ))}
+          </div>
+
           {/* Excluded regions */}
           <div
-            className="pointer-events-none absolute inset-y-0 left-0 bg-ink/15"
+            className="pointer-events-none absolute inset-y-0 left-0 bg-black/70"
             style={{ width: `${startPct}%` }}
           />
           <div
-            className="pointer-events-none absolute inset-y-0 right-0 bg-ink/15"
+            className="pointer-events-none absolute inset-y-0 right-0 bg-black/70"
             style={{ width: `${100 - endPct}%` }}
           />
 
           {/* Selected range */}
           <div
-            className="pointer-events-none absolute inset-y-0 border-y-2 border-accent bg-accent/15"
+            className="pointer-events-none absolute inset-y-0 border-y-4 border-accent"
             style={{ left: `${startPct}%`, width: `${Math.max(0, endPct - startPct)}%` }}
           />
 
           {/* Playhead */}
           <div
             aria-hidden="true"
-            className="pointer-events-none absolute inset-y-0 w-0.5 bg-ink"
+            className="pointer-events-none absolute inset-y-0 w-0.5 bg-white"
             style={{ left: `${playPct}%` }}
           />
 
@@ -231,11 +244,11 @@ export function TrimTimeline({
             onPointerUp={handlePointerUp}
             onPointerCancel={handlePointerUp}
             onKeyDown={(e) => handleKeyDown('start', e)}
-            className="absolute top-1/2 flex h-12 w-11 -translate-x-1/2 -translate-y-1/2 cursor-ew-resize items-center justify-center touch-pan-none"
+            className="absolute top-1/2 flex h-16 w-11 -translate-x-1/2 -translate-y-1/2 cursor-ew-resize items-center justify-center touch-pan-none"
             style={{ left: `${startPct}%` }}
           >
-            <span className="flex h-12 w-4 items-center justify-center border border-ink bg-accent">
-              <span className="h-5 w-0.5 bg-white" aria-hidden="true" />
+            <span className="flex h-16 w-4 items-center justify-center rounded bg-accent">
+              <span className="h-6 w-0.5 bg-on-accent" aria-hidden="true" />
             </span>
           </div>
 
@@ -255,11 +268,11 @@ export function TrimTimeline({
             onPointerUp={handlePointerUp}
             onPointerCancel={handlePointerUp}
             onKeyDown={(e) => handleKeyDown('end', e)}
-            className="absolute top-1/2 flex h-12 w-11 -translate-x-1/2 -translate-y-1/2 cursor-ew-resize items-center justify-center touch-pan-none"
+            className="absolute top-1/2 flex h-16 w-11 -translate-x-1/2 -translate-y-1/2 cursor-ew-resize items-center justify-center touch-pan-none"
             style={{ left: `${endPct}%` }}
           >
-            <span className="flex h-12 w-4 items-center justify-center border border-ink bg-accent">
-              <span className="h-5 w-0.5 bg-white" aria-hidden="true" />
+            <span className="flex h-16 w-4 items-center justify-center rounded bg-accent">
+              <span className="h-6 w-0.5 bg-on-accent" aria-hidden="true" />
             </span>
           </div>
         </div>
@@ -287,7 +300,7 @@ export function TrimTimeline({
                 e.currentTarget.blur();
               }
             }}
-            className="min-h-[44px] w-full border border-ink bg-paper px-3 py-2 font-mono text-base tabular-nums text-ink disabled:opacity-60"
+            className="min-h-[44px] w-full border border-rule bg-paper px-3 py-2 font-mono text-base tabular-nums text-ink disabled:opacity-60"
             aria-invalid={Boolean(startError)}
           />
           {startError ? (
@@ -317,7 +330,7 @@ export function TrimTimeline({
                 e.currentTarget.blur();
               }
             }}
-            className="min-h-[44px] w-full border border-ink bg-paper px-3 py-2 font-mono text-base tabular-nums text-ink disabled:opacity-60"
+            className="min-h-[44px] w-full border border-rule bg-paper px-3 py-2 font-mono text-base tabular-nums text-ink disabled:opacity-60"
             aria-invalid={Boolean(endError)}
           />
           {endError ? (

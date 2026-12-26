@@ -198,7 +198,7 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-paper text-ink">
-      <header className="border-b border-ink bg-surface">
+      <header className="border-b border-rule bg-surface">
         <div className="mx-auto flex max-w-6xl items-center justify-between gap-4 px-4 py-3 sm:px-6">
           <span className="font-display text-2xl font-black tracking-tight text-ink whitespace-nowrap shrink-0">
             Clipcut
@@ -238,10 +238,14 @@ export default function App() {
                 currentTime={currentTime}
                 onTimeUpdate={setCurrentTime}
                 onReplaceFile={handleReplaceFile}
+                onSeek={handleSeek}
+                isProcessing={isProcessing}
                 seekRequest={seekRequest}
               />
 
               <TrimTimeline
+                src={videoUrl}
+                rotate={settings.rotate}
                 duration={metadata.durationSec}
                 start={settings.start}
                 end={settings.end}
