@@ -17,16 +17,23 @@ import {
   Quality,
   type VideoCodec,
 } from 'mediabunny';
+import { ensureAacWasmEncoder } from './audioEncoders';
+import { runFfmpegFallback } from './ffmpegFallback';
 import {
+  type AudioFormatTarget,
+  canCopyAudioUnderTarget,
   computeBitratePlan,
   computeTargetDimensions,
   fitDimensionsToBitrate,
   describeDiscardReason,
   type EditSettings,
+  getAudioTargetCandidates,
   isTrimOnly,
   isVideoCopyOnly,
   type VideoMetadata,
 } from './mediaMath';
+
+export type ExportEngine = 'copy' | 'webcodecs' | 'webcodecs-wasm-aac' | 'ffmpeg-wasm';
 
 export interface ProcessResult {
   blob: Blob;
@@ -37,6 +44,7 @@ export interface ProcessResult {
   height: number;
   hasAudio: boolean;
   mode: 'copy' | 'transcode';
+  engine: ExportEngine;
   videoCodec: string | null;
   audioCodec: string | null;
   retried: boolean;
@@ -172,18 +180,106 @@ export async function inspectVideoFile(file: File): Promise<VideoMetadata> {
 export interface CodecPreflight {
   supported: boolean;
   reason?: string;
+  fallbackToFfmpeg: boolean;
   mode: 'copy' | 'transcode';
+  engine: ExportEngine;
   videoCodec: VideoCodec | null;
   audioCodec: AudioCodec | null;
+  audioTarget: AudioFormatTarget | null;
+  sourceAudioChannels: number;
+  sourceAudioSampleRate: number;
+  sourceAudioBps: number | null;
+  audioCopyCompatible: boolean;
   videoCopyPossible: boolean;
   audioCopyPossible: boolean;
+  reservedAudioBps?: number;
   videoBitrateMode: 'constant' | 'variable';
   audioBitrateMode: 'constant' | 'variable';
 }
 
+async function resolveSourceAudioBitrate(
+  audioTrack: Awaited<ReturnType<Input['getPrimaryAudioTrack']>>
+): Promise<number | null> {
+  if (!audioTrack) return null;
+  const avg = await audioTrack.getAverageBitrate().catch(() => null);
+  if (avg && Number.isFinite(avg) && avg > 0) return avg;
+  const peak = await audioTrack.getBitrate().catch(() => null);
+  if (peak && Number.isFinite(peak) && peak > 0) return peak;
+  const stats = await audioTrack.computePacketStats(120).catch(() => null);
+  if (stats && Number.isFinite(stats.averageBitrate) && stats.averageBitrate > 0) {
+    return stats.averageBitrate;
+  }
+  return null;
+}
+
+function makeUnsupported(
+  base: Pick<
+    CodecPreflight,
+    | 'sourceAudioChannels'
+    | 'sourceAudioSampleRate'
+    | 'sourceAudioBps'
+    | 'audioCopyCompatible'
+    | 'videoCopyPossible'
+    | 'audioCopyPossible'
+  >,
+  reason: string,
+  fallbackToFfmpeg: boolean,
+  videoCodec: VideoCodec | null = null,
+  videoBitrateMode: 'constant' | 'variable' = 'variable'
+): CodecPreflight {
+  return {
+    supported: false,
+    reason,
+    fallbackToFfmpeg,
+    mode: 'transcode',
+    engine: fallbackToFfmpeg ? 'ffmpeg-wasm' : 'webcodecs',
+    videoCodec,
+    audioCodec: null,
+    audioTarget: null,
+    ...base,
+    videoBitrateMode,
+    audioBitrateMode: 'variable',
+  };
+}
+
+async function pickAudioEncoder(params: {
+  codecs: AudioCodec[];
+  candidates: AudioFormatTarget[];
+  targetBps?: number;
+}): Promise<{
+  codec: AudioCodec;
+  target: AudioFormatTarget;
+  bitrateMode: 'constant' | 'variable';
+} | null> {
+  const { codecs, candidates, targetBps } = params;
+  for (const target of candidates) {
+    const codec = await getFirstEncodableAudioCodec(codecs, {
+      numberOfChannels: target.numberOfChannels,
+      sampleRate: target.sampleRate,
+      ...(targetBps !== undefined
+        ? { quality: new Quality({ bitrate: targetBps, bitrateMode: 'variable' }) }
+        : {}),
+    });
+    if (!codec) continue;
+
+    let bitrateMode: 'constant' | 'variable' = 'variable';
+    if (targetBps !== undefined) {
+      const cbrOk = await canEncodeAudio(codec, {
+        numberOfChannels: target.numberOfChannels,
+        sampleRate: target.sampleRate,
+        quality: new Quality({ bitrate: targetBps, bitrateMode: 'constant' }),
+      });
+      bitrateMode = cbrOk ? 'constant' : 'variable';
+    }
+    return { codec, target, bitrateMode };
+  }
+  return null;
+}
+
 export async function checkCodecSupport(
   file: File,
-  settings: EditSettings
+  settings: EditSettings,
+  onStatus?: (label: string) => void
 ): Promise<CodecPreflight> {
   const input = new Input({
     source: new BlobSource(file),
@@ -193,21 +289,23 @@ export async function checkCodecSupport(
   try {
     const videoTrack = await input.getPrimaryVideoTrack();
     if (!videoTrack) {
-      return {
-        supported: false,
-        reason: 'This file does not contain a video track.',
-        mode: 'transcode',
-        videoCodec: null,
-        audioCodec: null,
-        videoCopyPossible: false,
-        audioCopyPossible: false,
-        videoBitrateMode: 'variable',
-        audioBitrateMode: 'variable',
-      };
+      return makeUnsupported(
+        {
+          sourceAudioChannels: 0,
+          sourceAudioSampleRate: 0,
+          sourceAudioBps: null,
+          audioCopyCompatible: false,
+          videoCopyPossible: false,
+          audioCopyPossible: false,
+        },
+        'This file does not contain a video track.',
+        false
+      );
     }
 
     const audioTrack = await input.getPrimaryAudioTrack();
     const keepAudio = Boolean(audioTrack && !settings.mute);
+    const trimDuration = Math.max(0.1, settings.end - settings.start);
 
     const [
       srcVideoCodec,
@@ -216,33 +314,53 @@ export async function checkCodecSupport(
       displayHeight,
       audioChannels,
       audioSampleRate,
+      sourceAudioBps,
     ] = await Promise.all([
       videoTrack.getCodec(),
       audioTrack ? audioTrack.getCodec() : Promise.resolve(null),
       videoTrack.getDisplayWidth(),
       videoTrack.getDisplayHeight(),
-      audioTrack ? audioTrack.getNumberOfChannels() : Promise.resolve(2),
-      audioTrack ? audioTrack.getSampleRate() : Promise.resolve(48000),
+      audioTrack ? audioTrack.getNumberOfChannels() : Promise.resolve(0),
+      audioTrack ? audioTrack.getSampleRate() : Promise.resolve(0),
+      resolveSourceAudioBitrate(audioTrack),
     ]);
 
+    const audioCopyCompatible = Boolean(
+      keepAudio && srcAudioCodec && MP4_AUDIO_CODECS.has(srcAudioCodec)
+    );
     const videoCopyPossible = Boolean(
       isVideoCopyOnly(settings) && srcVideoCodec && MP4_VIDEO_CODECS.has(srcVideoCodec)
     );
-    const audioCopyPossible = Boolean(
+    // Tier 2a: Copy MP4-compatible audio even with a target size when it leaves budget for video.
+    const audioCopyPossible =
       !keepAudio ||
-        (srcAudioCodec &&
-          MP4_AUDIO_CODECS.has(srcAudioCodec) &&
-          settings.targetSizeMb === null)
-    );
+      canCopyAudioUnderTarget({
+        isMp4Compatible: audioCopyCompatible,
+        targetSizeMb: settings.targetSizeMb,
+        sourceAudioBps,
+        durationSec: trimDuration,
+      });
 
+    const baseInfo = {
+      sourceAudioChannels: audioChannels,
+      sourceAudioSampleRate: audioSampleRate,
+      sourceAudioBps,
+      audioCopyCompatible,
+      videoCopyPossible,
+      audioCopyPossible,
+    };
+
+    // Tier 1: Direct stream copy (no decode, no encode, no WASM).
     if (videoCopyPossible && audioCopyPossible) {
       return {
         supported: true,
+        fallbackToFfmpeg: false,
         mode: 'copy',
+        engine: 'copy',
         videoCodec: srcVideoCodec as VideoCodec,
         audioCodec: (keepAudio ? srcAudioCodec : null) as AudioCodec | null,
-        videoCopyPossible: true,
-        audioCopyPossible: true,
+        audioTarget: null,
+        ...baseInfo,
         videoBitrateMode: 'variable',
         audioBitrateMode: 'variable',
       };
@@ -252,32 +370,16 @@ export async function checkCodecSupport(
       const hint = isTrimOnly(settings)
         ? 'This file cannot be stream-copied directly into MP4, and your browser does not support WebCodecs to re-encode it.'
         : 'Your browser does not support WebCodecs, which is required to re-encode, rotate, resize, or compress video.';
-      return {
-        supported: false,
-        reason: `${hint} Try a current version of Chrome, Edge, or Safari.`,
-        mode: 'transcode',
-        videoCodec: null,
-        audioCodec: null,
-        videoCopyPossible,
-        audioCopyPossible,
-        videoBitrateMode: 'variable',
-        audioBitrateMode: 'variable',
-      };
+      return makeUnsupported(baseInfo, `${hint} Try a current version of Chrome, Edge, or Safari.`, true);
     }
 
     const canDecodeVideo = await videoTrack.canDecode();
     if (!canDecodeVideo) {
-      return {
-        supported: false,
-        reason: `This browser cannot decode the video codec (${srcVideoCodec ?? 'unknown'}) in this file.`,
-        mode: 'transcode',
-        videoCodec: null,
-        audioCodec: null,
-        videoCopyPossible,
-        audioCopyPossible,
-        videoBitrateMode: 'variable',
-        audioBitrateMode: 'variable',
-      };
+      return makeUnsupported(
+        baseInfo,
+        `This browser cannot decode the video codec (${srcVideoCodec ?? 'unknown'}) in this file.`,
+        true
+      );
     }
 
     const dims = computeTargetDimensions(
@@ -292,27 +394,29 @@ export async function checkCodecSupport(
       height: dims.height,
     });
     if (!encodableVideoCodec) {
-      return {
-        supported: false,
-        reason: `This browser cannot encode an MP4 video track at ${dims.width}x${dims.height}.`,
-        mode: 'transcode',
-        videoCodec: null,
-        audioCodec: null,
-        videoCopyPossible,
-        audioCopyPossible,
-        videoBitrateMode: 'variable',
-        audioBitrateMode: 'variable',
-      };
+      return makeUnsupported(
+        baseInfo,
+        `This browser cannot encode an MP4 video track at ${dims.width}x${dims.height}.`,
+        true
+      );
     }
 
+    const reservedAudioBps =
+      keepAudio && audioCopyPossible && settings.targetSizeMb !== null && sourceAudioBps
+        ? sourceAudioBps
+        : undefined;
+
     let videoBitrateMode: 'constant' | 'variable' = 'variable';
+    let plannedAudioBps: number | undefined;
     if (settings.targetSizeMb !== null) {
       const plan = computeBitratePlan({
         targetSizeMb: settings.targetSizeMb,
-        durationSec: Math.max(0.1, settings.end - settings.start),
+        durationSec: trimDuration,
         hasAudio: keepAudio,
+        reservedAudioBps,
         attempt: 1,
       });
+      plannedAudioBps = plan.audioBps;
       const cbrOk = await canEncodeVideo(encodableVideoCodec, {
         width: dims.width,
         height: dims.height,
@@ -321,7 +425,9 @@ export async function checkCodecSupport(
       videoBitrateMode = cbrOk ? 'constant' : 'variable';
     }
 
+    let engine: ExportEngine = 'webcodecs';
     let encodableAudioCodec: AudioCodec | null = null;
+    let audioTarget: AudioFormatTarget | null = null;
     let audioBitrateMode: 'constant' | 'variable' = 'variable';
 
     if (keepAudio && audioTrack) {
@@ -330,76 +436,73 @@ export async function checkCodecSupport(
       } else {
         const canDecodeAudio = await audioTrack.canDecode();
         if (!canDecodeAudio) {
-          return {
-            supported: false,
-            reason: `This browser cannot decode the audio track (${srcAudioCodec ?? 'unknown'}). Enable Mute if you want to export video only.`,
-            mode: 'transcode',
-            videoCodec: encodableVideoCodec,
-            audioCodec: null,
-            videoCopyPossible,
-            audioCopyPossible,
-            videoBitrateMode,
-            audioBitrateMode,
-          };
+          return makeUnsupported(
+            baseInfo,
+            `This browser cannot decode the audio track (${srcAudioCodec ?? 'unknown'}). Enable Mute if you want to export video only.`,
+            true,
+            encodableVideoCodec,
+            videoBitrateMode
+          );
         }
 
-        if (typeof window.AudioEncoder !== 'function') {
-          return {
-            supported: false,
-            reason: 'This browser cannot re-encode audio tracks with WebCodecs. Enable Mute to export video only.',
-            mode: 'transcode',
-            videoCodec: encodableVideoCodec,
-            audioCodec: null,
-            videoCopyPossible,
-            audioCopyPossible,
-            videoBitrateMode,
-            audioBitrateMode,
-          };
+        const candidates = getAudioTargetCandidates(audioChannels, audioSampleRate);
+        const probeBps = plannedAudioBps ?? 96_000;
+
+        // Tier 2b: Native WebCodecs audio encoder with automatic surround/sample-rate resampling.
+        if (typeof window.AudioEncoder === 'function') {
+          const nativePick = await pickAudioEncoder({
+            codecs: PREFERRED_AUDIO_CODECS,
+            candidates,
+            targetBps: settings.targetSizeMb !== null ? probeBps : undefined,
+          });
+          if (nativePick) {
+            encodableAudioCodec = nativePick.codec;
+            audioTarget = nativePick.target;
+            audioBitrateMode = nativePick.bitrateMode;
+          }
         }
 
-        encodableAudioCodec = await getFirstEncodableAudioCodec(PREFERRED_AUDIO_CODECS, {
-          numberOfChannels: audioChannels,
-          sampleRate: audioSampleRate,
-        });
+        // Tier 2c: Lazy WASM AAC-LC polyfill only if native WebCodecs could not encode audio.
+        if (!encodableAudioCodec) {
+          onStatus?.('Loading AAC audio encoder');
+          const loaded = await ensureAacWasmEncoder();
+          if (loaded) {
+            const wasmPick = await pickAudioEncoder({
+              codecs: ['aac'],
+              candidates,
+              targetBps: probeBps,
+            });
+            if (wasmPick) {
+              engine = 'webcodecs-wasm-aac';
+              encodableAudioCodec = wasmPick.codec;
+              audioTarget = wasmPick.target;
+              audioBitrateMode = 'variable';
+            }
+          }
+        }
 
         if (!encodableAudioCodec) {
-          return {
-            supported: false,
-            reason: 'This browser cannot encode a compatible MP4 audio track. Enable Mute to export video only.',
-            mode: 'transcode',
-            videoCodec: encodableVideoCodec,
-            audioCodec: null,
-            videoCopyPossible,
-            audioCopyPossible,
-            videoBitrateMode,
-            audioBitrateMode,
-          };
-        }
-
-        if (settings.targetSizeMb !== null) {
-          const plan = computeBitratePlan({
-            targetSizeMb: settings.targetSizeMb,
-            durationSec: Math.max(0.1, settings.end - settings.start),
-            hasAudio: true,
-            attempt: 1,
-          });
-          const cbrAudioOk = await canEncodeAudio(encodableAudioCodec, {
-            numberOfChannels: audioChannels,
-            sampleRate: audioSampleRate,
-            quality: new Quality({ bitrate: plan.audioBps, bitrateMode: 'constant' }),
-          });
-          audioBitrateMode = cbrAudioOk ? 'constant' : 'variable';
+          return makeUnsupported(
+            baseInfo,
+            'This browser cannot encode a compatible MP4 audio track. Enable Mute to export video only.',
+            true,
+            encodableVideoCodec,
+            videoBitrateMode
+          );
         }
       }
     }
 
     return {
       supported: true,
+      fallbackToFfmpeg: false,
       mode: 'transcode',
+      engine,
       videoCodec: encodableVideoCodec,
       audioCodec: encodableAudioCodec,
-      videoCopyPossible,
-      audioCopyPossible,
+      audioTarget,
+      ...baseInfo,
+      reservedAudioBps,
       videoBitrateMode,
       audioBitrateMode,
     };
@@ -477,11 +580,22 @@ async function runSingleConversion(params: {
       settings.resolution
     );
 
+    const resampleOpts =
+      preflight.audioTarget &&
+      (preflight.audioTarget.numberOfChannels !== preflight.sourceAudioChannels ||
+        preflight.audioTarget.sampleRate !== preflight.sourceAudioSampleRate)
+        ? {
+            numberOfChannels: preflight.audioTarget.numberOfChannels,
+            sampleRate: preflight.audioTarget.sampleRate,
+          }
+        : {};
+
     if (settings.targetSizeMb !== null) {
       const plan = computeBitratePlan({
         targetSizeMb: settings.targetSizeMb,
         durationSec: trimDuration,
         hasAudio: keepAudio,
+        reservedAudioBps: preflight.reservedAudioBps,
         attempt,
         previousOutputBytes,
         previousVideoBps,
@@ -509,14 +623,17 @@ async function runSingleConversion(params: {
       };
 
       if (keepAudio) {
-        audioOptions = {
-          forceTranscode: true,
-          codec: preflight.audioCodec ?? undefined,
-          quality: new Quality({
-            bitrate: plan.audioBps,
-            bitrateMode: preflight.audioBitrateMode,
-          }),
-        };
+        audioOptions = preflight.audioCopyPossible
+          ? {}
+          : {
+              forceTranscode: true,
+              codec: preflight.audioCodec ?? undefined,
+              ...resampleOpts,
+              quality: new Quality({
+                bitrate: plan.audioBps,
+                bitrateMode: preflight.audioBitrateMode,
+              }),
+            };
       } else {
         audioOptions = { discard: true };
       }
@@ -538,7 +655,11 @@ async function runSingleConversion(params: {
           : {
               forceTranscode: true,
               codec: preflight.audioCodec ?? undefined,
-              quality: new Quality({ quality: 'high' }),
+              ...resampleOpts,
+              quality:
+                preflight.engine === 'webcodecs-wasm-aac'
+                  ? new Quality({ bitrate: 96_000, bitrateMode: 'variable' })
+                  : new Quality({ quality: 'high' }),
             };
       } else {
         audioOptions = { discard: true };
@@ -660,61 +781,89 @@ export async function processVideo(params: {
   const { file, metadata, settings, signal, onProgress } = params;
 
   onProgress({ progress: 0, label: 'Checking codec support', attempt: 1 });
-  let preflight = await checkCodecSupport(file, settings);
+  let preflight = await checkCodecSupport(file, settings, (label) => {
+    onProgress({ progress: 0, label, attempt: 1 });
+  });
+
+  let blob: Blob;
+  let mode: 'copy' | 'transcode';
+  let engine: ExportEngine;
+  let retried = false;
+  let targetBytes: number | null = null;
 
   if (!preflight.supported) {
-    throw new Error(preflight.reason ?? 'This file or browser is not supported.');
-  }
-
-  let software = false;
-  const runWithFallback = async (
-    extra: { attempt: 1 | 2; previousOutputBytes?: number; previousVideoBps?: number }
-  ) => {
-    const base = { file, settings, hasAudio: metadata.hasAudio, signal, onProgress, ...extra };
-    try {
-      return await runSingleConversion({ ...base, preflight, software });
-    } catch (err) {
-      if (!(err instanceof StallError) || software) throw stallMessage(err);
-      software = true;
-      // The software encoder may not offer the same codec (often no H.264), so pick again.
-      const dims = computeTargetDimensions(
-        metadata.displayWidth,
-        metadata.displayHeight,
-        settings.rotate,
-        settings.resolution
-      );
-      const wanted = { ...dims, hardwareAcceleration: 'prefer-software' as const };
-      const videoCodec = await getFirstEncodableVideoCodec(PREFERRED_VIDEO_CODECS, wanted);
-      if (!videoCodec) throw stallMessage(err);
-      preflight = { ...preflight, videoCodec, videoBitrateMode: 'variable' };
+    if (!preflight.fallbackToFfmpeg) {
+      throw new Error(preflight.reason ?? 'This file or browser is not supported.');
+    }
+    // Tier 3: Single-threaded FFmpeg WASM fallback, isolated from Mediabunny.
+    const fallbackRun = await runFfmpegFallback({
+      file,
+      metadata,
+      settings,
+      audioCopyCompatible: preflight.audioCopyCompatible,
+      sourceAudioBps: preflight.sourceAudioBps,
+      signal,
+      onProgress,
+    });
+    blob = fallbackRun.blob;
+    mode = 'transcode';
+    engine = 'ffmpeg-wasm';
+    retried = fallbackRun.retried;
+    targetBytes = fallbackRun.targetBytes;
+  } else {
+    let software = false;
+    const runWithFallback = async (
+      extra: { attempt: 1 | 2; previousOutputBytes?: number; previousVideoBps?: number }
+    ) => {
+      const base = { file, settings, hasAudio: metadata.hasAudio, signal, onProgress, ...extra };
       try {
         return await runSingleConversion({ ...base, preflight, software });
-      } catch (again) {
-        throw stallMessage(again);
+      } catch (err) {
+        if (!(err instanceof StallError) || software) throw stallMessage(err);
+        software = true;
+        // The software encoder may not offer the same codec (often no H.264), so pick again.
+        const dims = computeTargetDimensions(
+          metadata.displayWidth,
+          metadata.displayHeight,
+          settings.rotate,
+          settings.resolution
+        );
+        const wanted = { ...dims, hardwareAcceleration: 'prefer-software' as const };
+        const videoCodec = await getFirstEncodableVideoCodec(PREFERRED_VIDEO_CODECS, wanted);
+        if (!videoCodec) throw stallMessage(err);
+        preflight = { ...preflight, videoCodec, videoBitrateMode: 'variable' };
+        try {
+          return await runSingleConversion({ ...base, preflight, software });
+        } catch (again) {
+          throw stallMessage(again);
+        }
       }
+    };
+
+    let run = await runWithFallback({ attempt: 1 });
+
+    if (
+      run.targetBytes !== null &&
+      run.blob.size > run.targetBytes &&
+      !signal.aborted
+    ) {
+      retried = true;
+      run = await runWithFallback({
+        attempt: 2,
+        previousOutputBytes: run.blob.size,
+        previousVideoBps: run.videoBps,
+      });
     }
-  };
 
-  let run = await runWithFallback({ attempt: 1 });
-
-  let retried = false;
-
-  if (
-    run.targetBytes !== null &&
-    run.blob.size > run.targetBytes &&
-    !signal.aborted
-  ) {
-    retried = true;
-    run = await runWithFallback({
-      attempt: 2,
-      previousOutputBytes: run.blob.size,
-      previousVideoBps: run.videoBps,
-    });
+    blob = run.blob;
+    mode = run.mode;
+    engine = preflight.engine;
+    targetBytes = run.targetBytes;
   }
 
   // Verify the written MP4 by reading its real container metadata back.
   const verifyInput = new Input({
-    source: new BlobSource(run.blob),
+    source: new BlobSource(blob),
     formats: ALL_FORMATS,
   });
 
@@ -749,18 +898,19 @@ export async function processVideo(params: {
   }
 
   return {
-    blob: run.blob,
-    url: URL.createObjectURL(run.blob),
-    sizeBytes: run.blob.size,
+    blob,
+    url: URL.createObjectURL(blob),
+    sizeBytes: blob.size,
     durationSec: outDuration,
     width: outWidth,
     height: outHeight,
     hasAudio: outHasAudio,
-    mode: run.mode,
+    mode,
+    engine,
     videoCodec: outVideoCodec,
     audioCodec: outAudioCodec,
     retried,
-    targetBytes: run.targetBytes,
-    metTarget: run.targetBytes === null ? true : run.blob.size <= run.targetBytes,
+    targetBytes,
+    metTarget: targetBytes === null ? true : blob.size <= targetBytes,
   };
 }

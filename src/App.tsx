@@ -215,7 +215,7 @@ export default function App() {
             role="status"
             className="border border-danger-rule bg-danger-bg px-4 py-3 text-sm text-danger-ink"
           >
-            WebCodecs is not available in this browser. Direct trim-only stream copy can still work for MP4-compatible files, but rotating, resizing, and compressing need Chrome, Edge, or Safari.
+            WebCodecs is not available in this browser. Trim-only MP4 cuts still stream-copy directly; rotating, resizing, and compressing will use the slower single-threaded FFmpeg WASM fallback.
           </div>
         )}
 

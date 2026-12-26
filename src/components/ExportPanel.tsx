@@ -285,22 +285,33 @@ export function ExportPanel({
         >
           <div className="flex flex-col gap-1">
             <span className="font-semibold text-ok-ink">
-              {result.mode === 'copy'
+              {result.engine === 'copy'
                 ? 'Exported by stream copy'
-                : result.retried
-                  ? 'Exported after bitrate retry'
-                  : 'Exported MP4 ready'}
+                : result.engine === 'ffmpeg-wasm'
+                  ? result.retried
+                    ? 'Exported with FFmpeg WASM after bitrate retry'
+                    : 'Exported with FFmpeg WASM'
+                  : result.engine === 'webcodecs-wasm-aac'
+                    ? result.retried
+                      ? 'Exported with WASM AAC after bitrate retry'
+                      : 'Exported with WASM AAC'
+                    : result.retried
+                      ? 'Exported after bitrate retry'
+                      : 'Exported MP4 ready'}
             </span>
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-xs tabular-nums text-ink">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-xs tabular-nums text-ink">
               <span>{formatBytes(result.sizeBytes)}</span>
-              <span aria-hidden="true">/</span>
               <span>{formatTimecode(result.durationSec)}</span>
-              <span aria-hidden="true">/</span>
               <span>
                 {result.width}x{result.height}
               </span>
-              <span aria-hidden="true">/</span>
-              <span>{result.hasAudio ? 'Audio kept' : 'No audio'}</span>
+              <span>
+                {result.hasAudio
+                  ? result.audioCodec
+                    ? `Audio kept (${result.audioCodec.toUpperCase()})`
+                    : 'Audio kept'
+                  : 'No audio'}
+              </span>
             </div>
             {result.targetBytes !== null && (
               <span

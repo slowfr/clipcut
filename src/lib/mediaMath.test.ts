@@ -1,13 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildFfmpegArgs,
   buildOutputFilename,
+  canCopyAudioUnderTarget,
   clampTrimRange,
   computeBitratePlan,
   computeTargetDimensions,
   fitDimensionsToBitrate,
   formatBytes,
   formatTimecode,
+  getAudioTargetCandidates,
   isTrimOnly,
   isVideoCopyOnly,
   parseTargetSizeMb,
@@ -80,6 +83,29 @@ test('computeBitratePlan computes budget and lowers bitrate on retry', () => {
   assert.ok(retry.audioBps <= first.audioBps);
 });
 
+test('computeBitratePlan preserves reservedAudioBps for copied audio', () => {
+  const first = computeBitratePlan({
+    targetSizeMb: 2,
+    durationSec: 10,
+    hasAudio: true,
+    reservedAudioBps: 128_000,
+    attempt: 1,
+  });
+  assert.equal(first.audioBps, 128_000);
+
+  const retry = computeBitratePlan({
+    targetSizeMb: 2,
+    durationSec: 10,
+    hasAudio: true,
+    reservedAudioBps: 128_000,
+    attempt: 2,
+    previousOutputBytes: 2_500_000,
+    previousVideoBps: first.videoBps,
+  });
+  assert.equal(retry.audioBps, 128_000);
+  assert.ok(retry.videoBps < first.videoBps);
+});
+
 test('computeBitratePlan sets audioBps to 0 when muted and flags tiny targets', () => {
   const muted = computeBitratePlan({
     targetSizeMb: 1,
@@ -96,6 +122,75 @@ test('computeBitratePlan sets audioBps to 0 when muted and flags tiny targets', 
     attempt: 1,
   });
   assert.equal(tiny.isTooSmall, true);
+});
+
+test('getAudioTargetCandidates keeps source first and appends standard fallbacks without duplicates', () => {
+  assert.deepEqual(getAudioTargetCandidates(6, 22_050), [
+    { numberOfChannels: 6, sampleRate: 22_050 },
+    { numberOfChannels: 2, sampleRate: 48_000 },
+    { numberOfChannels: 1, sampleRate: 48_000 },
+    { numberOfChannels: 2, sampleRate: 44_100 },
+  ]);
+  assert.deepEqual(getAudioTargetCandidates(1, 48_000), [
+    { numberOfChannels: 1, sampleRate: 48_000 },
+    { numberOfChannels: 1, sampleRate: 44_100 },
+  ]);
+});
+
+test('canCopyAudioUnderTarget keeps compatible audio only when it leaves video budget', () => {
+  assert.equal(
+    canCopyAudioUnderTarget({ isMp4Compatible: false, targetSizeMb: null, sourceAudioBps: 128_000, durationSec: 10 }),
+    false
+  );
+  assert.equal(
+    canCopyAudioUnderTarget({ isMp4Compatible: true, targetSizeMb: null, sourceAudioBps: null, durationSec: 10 }),
+    true
+  );
+  assert.equal(
+    canCopyAudioUnderTarget({ isMp4Compatible: true, targetSizeMb: 2, sourceAudioBps: 128_000, durationSec: 10 }),
+    true
+  );
+  assert.equal(
+    canCopyAudioUnderTarget({ isMp4Compatible: true, targetSizeMb: 0.2, sourceAudioBps: 256_000, durationSec: 10 }),
+    false
+  );
+});
+
+test('buildFfmpegArgs builds trim, rotate, scale, mute, and target-bitrate flags', () => {
+  const args = buildFfmpegArgs({
+    inputName: 'input.mp4',
+    outputName: 'output.mp4',
+    start: 1,
+    end: 4,
+    mute: false,
+    rotate: 90,
+    width: 480,
+    height: 852,
+    scale: true,
+    copyAudio: false,
+    hasAudio: true,
+    videoBps: 350_000,
+    audioBps: 64_000,
+  });
+  assert.ok(args.includes('-vf') && args.includes('transpose=1,scale=480:852'));
+  assert.ok(args.includes('-b:v') && args.includes('350k'));
+  assert.ok(args.includes('-c:a') && args.includes('aac'));
+
+  const muted = buildFfmpegArgs({
+    inputName: 'in.webm',
+    outputName: 'out.mp4',
+    start: 0,
+    end: 3,
+    mute: true,
+    rotate: 0,
+    width: 640,
+    height: 360,
+    scale: false,
+    copyAudio: false,
+    hasAudio: true,
+  });
+  assert.ok(muted.includes('-an'));
+  assert.ok(!muted.includes('-vf'));
 });
 
 test('buildOutputFilename, formatBytes, and parseTargetSizeMb handle edge cases', () => {
